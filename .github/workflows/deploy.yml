@@ -5,45 +5,95 @@ on:
     branches:
       - main
 
+permissions: {}
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false # Never interrupt an upload
+
 jobs:
-  deploy:
-    runs-on: ubuntu-22.04
+  # Runs third-party code (Boop! and its dependencies), so it must not have access to any secret
+  build:
+    name: build
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout the repository
-        uses: actions/checkout@v2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.10'
+          python-version: '3.14'
 
       - name: Setup locale
-        run: |
-          sudo apt-get install locales
-          sudo locale-gen en_GB.utf8
+        run: sudo locale-gen en_GB.utf8
 
       - name: Install Boop!
+        env:
+          # When changing it, also run the command in boop-requirements.txt (with --upgrade for newer versions)
+          BOOP_COMMIT: 733809e5d3f5863675900246fc1c228bd24bbf20
         run: |
-          git clone https://framagit.org/marienfressinaud/boop.git boop
-          pip install -r boop/requirements.txt
-          echo "$(pwd)/boop" >> $GITHUB_PATH
+          git clone -q --depth 1 --revision "$BOOP_COMMIT" https://framagit.org/marienfressinaud/boop.git "$RUNNER_TEMP/boop"
+          echo "$RUNNER_TEMP/boop" >> "$GITHUB_PATH"
+          pip install --require-hashes --only-binary :all: -r .github/boop-requirements.txt
 
-      - name: Install SSH key
-        uses: shimataro/ssh-key-action@v2
+      - name: Build the website
+        run: make build-production
+
+      - name: Upload the website
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
-          name: id_ed25519
-          known_hosts: ${{ secrets.SSH_KNOWN_HOSTS }}
-          config: |
-            Host freshrss
+          name: site
+          path: _site/
+          if-no-files-found: error
+          include-hidden-files: true # E.g. .well-known/
+          retention-days: 1
+
+  # Has access to the SSH key, so it must not run any third-party code, nor anything from the build
+  deploy:
+    name: deploy
+    needs: build
+    runs-on: ubuntu-26.04
+    environment: production
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout the repository # For the Makefile
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the website
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: site
+          path: _site/
+
+      - name: Set up SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+        run: |
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > ~/.ssh/id_ed25519
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          cat > ~/.ssh/config <<EOF
+          Host freshrss
             HostName freshrss.org
-            Port ${{ secrets.SSH_PORT }}
-            IdentityFile ~/.ssh/id_ed25519
-            IdentitiesOnly yes
+          Host *
+            Port $SSH_PORT
+            StrictHostKeyChecking yes
+          EOF
 
-      - name: Configure the environment
-        run: echo SERVER_DEST=${{ secrets.SERVER_DEST }} > .env
-
-      - name: Build and publish the blog
-        run: make publish
+      - name: Publish the website
+        env:
+          SERVER_DEST: ${{ secrets.SERVER_DEST }}
+        run: make upload
