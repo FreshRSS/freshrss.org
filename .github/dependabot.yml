@@ -12,3 +12,13 @@ updates:
       github-actions:
         patterns:
           - '*'
+  - package-ecosystem: "pip"
+    directory: "/.github/" # boop-requirements.txt
+    schedule:
+      interval: "monthly"
+    cooldown:
+      default-days: 7
+    groups:
+      boop:
+        patterns:
+          - '*'
